@@ -11,6 +11,7 @@ import threading
 import atexit
 import argparse
 import shutil
+from collections import defaultdict
 from collections import deque
 from datetime import datetime
 from whad.ble import Central, Peripheral, Scanner
@@ -40,6 +41,17 @@ radio_owner_lock = threading.Lock()
 radio_owner = "mission"
 cleanup_done = False
 
+# Discovery tuning
+BLE_DISCOVERY_TIMEOUT = 10.0
+BLE_IDLE_SLEEP = 0.25
+CLASSIC_SCAN_INTERVAL = 45
+WATCHDOG_INTERVAL = 30
+GATT_CRAWL_RSSI_THRESHOLD = -80
+GATT_CRAWL_ATTEMPTS = 5
+GATT_CONNECT_TIMEOUT = 12
+GATT_FAILURE_COOLDOWN_BASE = 120
+GATT_FAILURE_COOLDOWN_MAX = 900
+
 # Global Config (filled by main)
 CONFIG = {
     "base_path": "/mnt/mypassport/captures/warfare",
@@ -64,20 +76,74 @@ BLACKLIST = ["dc:6e:00:46:45:8b"]
 class DeviceEntry:
     def __init__(self, mac):
         self.mac = mac
+        self.name = None
+        self.address_type = None
         self.rssi_history = []
         self.max_history = 10
         self.crawled = False
         self.crawl_attempts = 0
+        self.first_seen = None
+        self.last_seen = None
+        self.min_rssi = None
+        self.max_rssi = None
+        self.sample_count = 0
+        self.classic_info = {}
+        self.gatt_failures = 0
+        self.gatt_next_retry_at = 0.0
 
-    def add_rssi(self, rssi):
+    @property
+    def paired(self):
+        return bool(self.classic_info.get("paired"))
+
+    @property
+    def trusted(self):
+        return bool(self.classic_info.get("trusted"))
+
+    @property
+    def connected(self):
+        return bool(self.classic_info.get("connected"))
+
+    def add_rssi(self, rssi, seen_at=None):
         self.rssi_history.append(rssi)
         if len(self.rssi_history) > self.max_history:
             self.rssi_history.pop(0)
+        self.sample_count += 1
+        seen_at = seen_at or datetime.now().isoformat()
+        if self.first_seen is None:
+            self.first_seen = seen_at
+        self.last_seen = seen_at
+        self.min_rssi = rssi if self.min_rssi is None else min(self.min_rssi, rssi)
+        self.max_rssi = rssi if self.max_rssi is None else max(self.max_rssi, rssi)
 
     @property
     def avg_rssi(self):
         if not self.rssi_history: return -100
         return sum(self.rssi_history) / len(self.rssi_history)
+
+    def gatt_retry_ready(self):
+        return time.time() >= self.gatt_next_retry_at
+
+    def gatt_target_score(self):
+        paired_score = 1 if self.paired else 0
+        trusted_score = 1 if self.trusted else 0
+        connected_score = 1 if self.connected else 0
+        return (
+            connected_score,
+            trusted_score,
+            paired_score,
+            self.sample_count,
+            1 if get_oui_vendor(self.mac) == "Apple" else 0,
+            self.avg_rssi,
+        )
+
+    def record_gatt_failure(self):
+        self.gatt_failures += 1
+        cooldown = min(GATT_FAILURE_COOLDOWN_BASE * (2 ** max(self.gatt_failures - 1, 0)), GATT_FAILURE_COOLDOWN_MAX)
+        self.gatt_next_retry_at = time.time() + cooldown
+
+    def record_gatt_success(self):
+        self.gatt_failures = 0
+        self.gatt_next_retry_at = 0.0
 
 def setup_dirs(base_path):
     for sub in ["pcaps", "gatt_dumps", "logs"]:
@@ -112,19 +178,320 @@ def init_db(db_path):
                       rssi_avg REAL, 
                       platform TEXT, 
                       metadata TEXT,
-                      raw_payload TEXT)''')
+                      raw_payload TEXT,
+                      scan_rsp_payload TEXT,
+                      advertisement_metadata TEXT,
+                      scan_rsp_metadata TEXT,
+                      rssi_min REAL,
+                      rssi_max REAL,
+                      sample_count INTEGER,
+                      first_seen_rssi_ts TIMESTAMP,
+                      last_seen_rssi_ts TIMESTAMP)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS device_events
+                     (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      mac TEXT,
+                      seen_at TIMESTAMP,
+                      rssi REAL,
+                      name TEXT,
+                      oui TEXT,
+                      platform TEXT,
+                      metadata TEXT,
+                      raw_payload TEXT,
+                      scan_rsp_payload TEXT,
+                      advertisement_metadata TEXT,
+                      scan_rsp_metadata TEXT,
+                      source TEXT)''')
         c.execute('''CREATE TABLE IF NOT EXISTS gatt_services
                      (mac TEXT, 
                       uuid TEXT, 
                       name TEXT, 
                       data TEXT,
                       PRIMARY KEY (mac, uuid))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS gatt_characteristics
+                     (mac TEXT,
+                      service_uuid TEXT,
+                      char_uuid TEXT,
+                      handle INTEGER,
+                      properties TEXT,
+                      value TEXT,
+                      data TEXT,
+                      PRIMARY KEY (mac, service_uuid, char_uuid, handle))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS gatt_descriptors
+                     (mac TEXT,
+                      service_uuid TEXT,
+                      char_uuid TEXT,
+                      desc_uuid TEXT,
+                      handle INTEGER,
+                      value TEXT,
+                      data TEXT,
+                      PRIMARY KEY (mac, service_uuid, char_uuid, desc_uuid, handle))''')
         c.execute('''CREATE TABLE IF NOT EXISTS classic_devices
                      (mac TEXT PRIMARY KEY,
                       name TEXT,
                       class_of_device TEXT,
                       sdp_xml TEXT,
                       last_seen TIMESTAMP)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS classic_device_events
+                     (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      mac TEXT,
+                      seen_at TIMESTAMP,
+                      name TEXT,
+                      class_of_device TEXT,
+                      paired INTEGER,
+                      trusted INTEGER,
+                      blocked INTEGER,
+                      connected INTEGER,
+                      uuids TEXT,
+                      info_text TEXT,
+                      sdp_xml TEXT,
+                      source TEXT)''')
+
+        def ensure_column(table, column, definition):
+            c.execute(f"PRAGMA table_info({table})")
+            existing = {row[1] for row in c.fetchall()}
+            if column not in existing:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+        ensure_column("devices", "rssi_min", "REAL")
+        ensure_column("devices", "rssi_max", "REAL")
+        ensure_column("devices", "sample_count", "INTEGER")
+        ensure_column("devices", "first_seen_rssi_ts", "TIMESTAMP")
+        ensure_column("devices", "last_seen_rssi_ts", "TIMESTAMP")
+        ensure_column("devices", "scan_rsp_payload", "TEXT")
+        ensure_column("devices", "advertisement_metadata", "TEXT")
+        ensure_column("devices", "scan_rsp_metadata", "TEXT")
+        ensure_column("device_events", "scan_rsp_payload", "TEXT")
+        ensure_column("device_events", "scan_rsp_metadata", "TEXT")
+
+def is_generic_name(name):
+    if not name:
+        return True
+    norm = str(name).strip().lower()
+    if not norm:
+        return True
+    return norm in {
+        "unknown", "unnamed", "device", "ble device", "n/a", "none"
+    } or len(norm) <= 3
+
+def merge_device_names(*names):
+    best = None
+    for name in names:
+        if is_generic_name(name):
+            continue
+        if best is None:
+            best = name.strip()
+            continue
+        best_norm = best.strip()
+        cand = name.strip()
+        if len(cand) > len(best_norm) and not cand.upper().startswith("MAC"):
+            best = cand
+    return best
+
+def normalize_uuid_short(uuid_value):
+    s = str(uuid_value).upper().strip()
+    if s.startswith("0000") and len(s) >= 8:
+        return s[4:8]
+    if len(s) == 4:
+        return s
+    return s.replace("-", "")
+
+def extract_gatt_device_name(services):
+    candidates = []
+    for service in services:
+        for char in service.get("chars", []):
+            if normalize_uuid_short(char.get("uuid")) != "2A00":
+                continue
+            value_hex = char.get("value")
+            if not value_hex:
+                continue
+            try:
+                candidates.append(bytes.fromhex(value_hex).decode("utf-8", errors="replace").strip())
+            except Exception:
+                continue
+    return merge_device_names(*candidates)
+
+def payload_hex(records):
+    if records is None:
+        return ""
+    try:
+        if hasattr(records, "to_bytes"):
+            return records.to_bytes().hex()
+        return bytes(records).hex()
+    except Exception:
+        return ""
+
+def pick_platform(*candidates):
+    for candidate in candidates:
+        if not candidate or candidate == "Generic":
+            continue
+        return candidate
+    return "Generic"
+
+def build_ble_observation(advert):
+    adv_raw = payload_hex(getattr(advert, "adv_records", None))
+    rsp_raw = payload_hex(getattr(advert, "scan_rsp_records", None))
+    adv_meta = decode_ble_payload(adv_raw)
+    rsp_meta = decode_ble_payload(rsp_raw) if rsp_raw else {
+        "platform": "Generic",
+        "structures": [],
+        "fields": {
+            "flags": [],
+            "local_names": [],
+            "service_uuids_16": [],
+            "service_uuids_32": [],
+            "service_uuids_128": [],
+            "service_data": [],
+            "manufacturer_data": [],
+        },
+    }
+
+    adv_name = merge_device_names(
+        getattr(advert, "name", None),
+        *adv_meta["fields"]["local_names"],
+    )
+    rsp_name = merge_device_names(
+        *rsp_meta["fields"]["local_names"],
+    )
+    merged_name = merge_device_names(adv_name, rsp_name)
+    platform = pick_platform(adv_meta["platform"], rsp_meta["platform"])
+    if platform == "Generic":
+        platform = detect_platform(adv_raw) if adv_raw else "Generic"
+
+    apple_data = None
+    if platform == "Apple":
+        apple_data = parse_apple_data(adv_raw) or parse_apple_data(rsp_raw)
+
+    metadata = {
+        "advertisement": adv_meta,
+        "scan_response": rsp_meta if rsp_raw else None,
+        "merged_name": merged_name,
+        "advertisement_name": adv_name,
+        "scan_response_name": rsp_name,
+        "platform": platform,
+    }
+    if apple_data:
+        metadata["apple"] = apple_data
+
+    return {
+        "adv_raw": adv_raw,
+        "rsp_raw": rsp_raw,
+        "adv_meta": adv_meta,
+        "rsp_meta": rsp_meta,
+        "name": merged_name,
+        "advertisement_name": adv_name,
+        "scan_response_name": rsp_name,
+        "platform": platform,
+        "metadata": metadata,
+        "apple_data": apple_data,
+    }
+
+def ad_type_name(ad_type):
+    return {
+        0x01: "Flags",
+        0x02: "Incomplete 16-bit UUIDs",
+        0x03: "Complete 16-bit UUIDs",
+        0x04: "Incomplete 32-bit UUIDs",
+        0x05: "Complete 32-bit UUIDs",
+        0x06: "Incomplete 128-bit UUIDs",
+        0x07: "Complete 128-bit UUIDs",
+        0x08: "Shortened Local Name",
+        0x09: "Complete Local Name",
+        0x0A: "TX Power",
+        0x16: "Service Data 16-bit UUID",
+        0x20: "Service Data 32-bit UUID",
+        0x21: "Service Data 128-bit UUID",
+        0xFF: "Manufacturer Specific Data",
+    }.get(ad_type, f"AD Type 0x{ad_type:02x}")
+
+def bytes_to_hex(data):
+    return data.hex() if data else None
+
+def decode_ble_payload(raw_hex):
+    parsed = {
+        "platform": "Generic",
+        "structures": [],
+        "fields": {
+            "flags": [],
+            "local_names": [],
+            "service_uuids_16": [],
+            "service_uuids_32": [],
+            "service_uuids_128": [],
+            "service_data": [],
+            "manufacturer_data": [],
+        },
+    }
+
+    try:
+        payload = bytes.fromhex(raw_hex)
+    except ValueError:
+        return parsed
+
+    idx = 0
+    while idx < len(payload):
+        length = payload[idx]
+        if length == 0:
+            break
+        end = idx + 1 + length
+        if end > len(payload):
+            break
+        ad_type = payload[idx + 1]
+        data = payload[idx + 2:end]
+        entry = {
+            "type": ad_type,
+            "type_name": ad_type_name(ad_type),
+            "data_hex": bytes_to_hex(data),
+        }
+
+        if ad_type in (0x08, 0x09):
+            text = data.decode("utf-8", errors="replace")
+            entry["text"] = text
+            parsed["fields"]["local_names"].append(text)
+        elif ad_type == 0x01:
+            parsed["fields"]["flags"].append(bytes_to_hex(data))
+        elif ad_type in (0x02, 0x03, 0x04, 0x05, 0x06, 0x07):
+            width = 2 if ad_type in (0x02, 0x03) else 4 if ad_type in (0x04, 0x05) else 16
+            values = [data[i:i + width] for i in range(0, len(data), width) if len(data[i:i + width]) == width]
+            uuids = [chunk.hex() for chunk in values]
+            entry["uuids"] = uuids
+            if ad_type in (0x02, 0x03):
+                parsed["fields"]["service_uuids_16"].extend(uuids)
+            elif ad_type in (0x04, 0x05):
+                parsed["fields"]["service_uuids_32"].extend(uuids)
+            else:
+                parsed["fields"]["service_uuids_128"].extend(uuids)
+        elif ad_type in (0x16, 0x20, 0x21):
+            entry["service_data_hex"] = bytes_to_hex(data)
+            parsed["fields"]["service_data"].append({
+                "type": ad_type,
+                "type_name": ad_type_name(ad_type),
+                "data_hex": bytes_to_hex(data),
+            })
+        elif ad_type == 0xFF:
+            company_id = int.from_bytes(data[:2], byteorder="little") if len(data) >= 2 else None
+            entry["company_id"] = company_id
+            entry["company_id_hex"] = data[:2].hex() if len(data) >= 2 else None
+            entry["manufacturer_data_hex"] = bytes_to_hex(data[2:]) if len(data) > 2 else None
+            parsed["fields"]["manufacturer_data"].append({
+                "company_id": company_id,
+                "company_id_hex": data[:2].hex() if len(data) >= 2 else None,
+                "data_hex": bytes_to_hex(data[2:]) if len(data) > 2 else None,
+            })
+
+        parsed["structures"].append(entry)
+        idx = end
+
+    if parsed["fields"]["manufacturer_data"]:
+        for m in parsed["fields"]["manufacturer_data"]:
+            if m.get("company_id") == 76:
+                parsed["platform"] = "Apple"
+                break
+    for chunk in parsed["fields"]["service_data"]:
+        if chunk["data_hex"] and chunk["data_hex"].startswith("fe2c"):
+            parsed["platform"] = "Google (Fast Pair)"
+        elif chunk["data_hex"] and chunk["data_hex"].startswith("09000106"):
+            parsed["platform"] = "Microsoft (Swift Pair)"
+
+    return parsed
 
 def get_oui_vendor(mac):
     prefix = mac.replace(":", "")[:6].upper()
@@ -168,16 +535,10 @@ def iter_ad_structures(raw_hex):
     return records
 
 def detect_platform(raw_payload):
+    parsed = decode_ble_payload(raw_payload)
+    if parsed["platform"] != "Generic":
+        return parsed["platform"]
     raw_payload = raw_payload.lower()
-    for ad_type, data in iter_ad_structures(raw_payload):
-        if ad_type == 0xFF and data.startswith(b"\x4c\x00"):
-            return "Apple"
-        if ad_type == 0x16 and data.startswith(b"\x09\x00\x01\x06"):
-            return "Microsoft (Swift Pair)"
-        if ad_type == 0x16 and data.startswith(b"\x2c\xfe"):
-            return "Google (Fast Pair)"
-        if ad_type == 0xFF and data.startswith(b"\x00\x00"):
-            return "AltBeacon"
     if "4c00" in raw_payload:
         return "Apple"
     if "06000109" in raw_payload:
@@ -200,13 +561,16 @@ def parse_apple_data(raw_hex):
         "16": "MagSafe"
     }
 
-    for ad_type, payload in iter_ad_structures(raw_hex):
-        if ad_type != 0xFF or not payload.startswith(b"\x4c\x00"):
+    parsed = decode_ble_payload(raw_hex)
+    for md in parsed["fields"]["manufacturer_data"]:
+        if md.get("company_id") != 76:
             continue
-        if len(payload) < 3:
-            return data
-        subtype = payload[2:3].hex()
-        data["type"] = type_map.get(subtype, f"Unknown ({subtype})")
+        data["company_id"] = md.get("company_id")
+        data["company_id_hex"] = md.get("company_id_hex")
+        data["manufacturer_data_hex"] = md.get("data_hex")
+        if md.get("data_hex") and len(md["data_hex"]) >= 2:
+            subtype = md["data_hex"][:2]
+            data["type"] = type_map.get(subtype, f"Unknown ({subtype})")
         return data
 
     idx = raw_hex.find("4c00")
@@ -231,13 +595,24 @@ def flush_ble_queue(db_path, force=False):
 
     try:
         with Database(db_path) as c:
-            c.executemany('''INSERT INTO devices (mac, first_seen, last_seen, name, oui, rssi_avg, platform, metadata, raw_payload)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            c.executemany('''INSERT INTO devices (mac, first_seen, last_seen, name, oui, rssi_avg, platform, metadata, raw_payload, scan_rsp_payload, advertisement_metadata, scan_rsp_metadata, rssi_min, rssi_max, sample_count, first_seen_rssi_ts, last_seen_rssi_ts)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                              ON CONFLICT(mac) DO UPDATE SET 
+                             name=excluded.name,
+                             oui=excluded.oui,
+                             platform=excluded.platform,
                              last_seen=excluded.last_seen, 
                              rssi_avg=excluded.rssi_avg,
                              metadata=COALESCE(excluded.metadata, devices.metadata),
-                             raw_payload=excluded.raw_payload''', pending)
+                             raw_payload=excluded.raw_payload,
+                             scan_rsp_payload=excluded.scan_rsp_payload,
+                             advertisement_metadata=COALESCE(excluded.advertisement_metadata, devices.advertisement_metadata),
+                             scan_rsp_metadata=COALESCE(excluded.scan_rsp_metadata, devices.scan_rsp_metadata),
+                             rssi_min=MIN(COALESCE(devices.rssi_min, excluded.rssi_min), excluded.rssi_min),
+                             rssi_max=MAX(COALESCE(devices.rssi_max, excluded.rssi_max), excluded.rssi_max),
+                             sample_count=excluded.sample_count,
+                             first_seen_rssi_ts=COALESCE(devices.first_seen_rssi_ts, excluded.first_seen_rssi_ts),
+                             last_seen_rssi_ts=excluded.last_seen_rssi_ts''', pending)
         ble_write_last_flush = now
     except Exception as e:
         logging.warning(f"[!] BLE write flush failed, re-queueing {len(pending)} rows: {e}")
@@ -260,8 +635,105 @@ def persist_gatt_services(db_path, mac, services):
                              name=excluded.name,
                              data=excluded.data''',
                           (mac, service["uuid"], None, json.dumps(service, indent=2)))
+                for char in service.get("chars", []):
+                    c.execute('''INSERT INTO gatt_characteristics (mac, service_uuid, char_uuid, handle, properties, value, data)
+                                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                                 ON CONFLICT(mac, service_uuid, char_uuid, handle) DO UPDATE SET
+                                 properties=excluded.properties,
+                                 value=excluded.value,
+                                 data=excluded.data''',
+                              (mac,
+                               service["uuid"],
+                               char["uuid"],
+                               char.get("handle"),
+                               char.get("properties"),
+                               char.get("value"),
+                               json.dumps(char, indent=2)))
+                    for desc in char.get("descriptors", []):
+                        c.execute('''INSERT INTO gatt_descriptors (mac, service_uuid, char_uuid, desc_uuid, handle, value, data)
+                                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                                     ON CONFLICT(mac, service_uuid, char_uuid, desc_uuid, handle) DO UPDATE SET
+                                     value=excluded.value,
+                                     data=excluded.data''',
+                                  (mac,
+                                   service["uuid"],
+                                   char["uuid"],
+                                   desc["uuid"],
+                                   desc.get("handle"),
+                                   desc.get("value"),
+                                   json.dumps(desc, indent=2)))
     except Exception as e:
         logging.warning(f"[!] Failed to persist GATT services for {mac}: {e}")
+
+def parse_classic_info(info_text):
+    info = {
+        "name": None,
+        "class_of_device": None,
+        "paired": None,
+        "trusted": None,
+        "blocked": None,
+        "connected": None,
+        "uuids": [],
+    }
+    for line in info_text.splitlines():
+        line = line.strip()
+        if line.startswith("Name:"):
+            info["name"] = line.split("Name:", 1)[1].strip()
+        elif line.startswith("Alias:") and not info["name"]:
+            info["name"] = line.split("Alias:", 1)[1].strip()
+        if line.startswith("Class:"):
+            info["class_of_device"] = line.split("Class:", 1)[1].strip()
+        elif line.startswith("Paired:"):
+            info["paired"] = line.split("Paired:", 1)[1].strip().lower() == "yes"
+        elif line.startswith("Trusted:"):
+            info["trusted"] = line.split("Trusted:", 1)[1].strip().lower() == "yes"
+        elif line.startswith("Blocked:"):
+            info["blocked"] = line.split("Blocked:", 1)[1].strip().lower() == "yes"
+        elif line.startswith("Connected:"):
+            info["connected"] = line.split("Connected:", 1)[1].strip().lower() == "yes"
+        elif line.startswith("UUID:"):
+            info["uuids"].append(line.split("UUID:", 1)[1].strip())
+    return info
+
+def crawl_classic_info(mac):
+    try:
+        output = subprocess.check_output(["sudo", "bluetoothctl", "info", mac], timeout=10).decode()
+        return output
+    except Exception as e:
+        logging.debug(f"[!] bluetoothctl info failed for {mac}: {e}")
+        return None
+
+def gatt_connect_modes(entry):
+    addr_type = getattr(entry, "address_type", None)
+    if addr_type == 0:
+        return [False, True]
+    if addr_type == 1:
+        return [True, False]
+    return [False, True]
+
+def read_gatt_device_name(conn):
+    try:
+        conn.discover()
+        for service in conn.services():
+            for char in service.characteristics():
+                if normalize_uuid_short(char.uuid) != "2A00":
+                    continue
+                if not (char.properties & Characteristic.READ):
+                    continue
+                try:
+                    val = char.read()
+                except Exception as e:
+                    logging.debug(f"  [!] 0x2A00 read failed for {char.uuid}: {e}")
+                    continue
+                if not val:
+                    continue
+                try:
+                    return val.decode("utf-8", errors="replace").strip()
+                except Exception:
+                    continue
+    except Exception as e:
+        logging.debug(f"  [!] GATT name probe failed: {e}")
+    return None
 
 def crawl_gatt(mac, base_path, retries=2):
     device = None
@@ -270,15 +742,29 @@ def crawl_gatt(mac, base_path, retries=2):
         interface = CONFIG["whad_interface"]
         device = WhadDevice.create(interface)
         central = Central(device)
+        entry = None
+        with inventory_lock:
+            entry = device_inventory.get(mac)
         
         for attempt in range(retries + 1):
             try:
-                logging.info(f"[*] Connecting to {mac} for AGGRESSIVE GATT crawl (Attempt {attempt+1}/{retries+1})...")
+                random_modes = gatt_connect_modes(entry)
+                random_mode = random_modes[min(attempt, len(random_modes) - 1)]
+                logging.info(f"[*] Connecting to {mac} for AGGRESSIVE GATT crawl (Attempt {attempt+1}/{retries+1}, random={random_mode})...")
                 # Hardware cool-down before connection
                 time.sleep(1)
-                conn = central.connect(mac, random=True)
+                conn = central.connect(mac, random=random_mode, timeout=GATT_CONNECT_TIMEOUT)
                 if conn:
+                    gatt_name = read_gatt_device_name(conn)
+                    services = []
+                    if gatt_name:
+                        logging.info(f"[*] GATT identity for {mac}: {gatt_name}")
+                        with inventory_lock:
+                            if entry:
+                                entry.name = merge_device_names(entry.name, gatt_name)
                     conn.discover()
+                    if not gatt_name:
+                        gatt_name = extract_gatt_device_name([])
                     services = []
                     for service in conn.services():
                         s_data = {"uuid": str(service.uuid), "chars": []}
@@ -317,9 +803,34 @@ def crawl_gatt(mac, base_path, retries=2):
                     with open(dump_file, 'w') as f:
                         json.dump(services, f, indent=2)
                     persist_gatt_services(CONFIG["base_path"], mac, services)
-                    
+                    gatt_name = merge_device_names(gatt_name, extract_gatt_device_name(services))
+                    if gatt_name:
+                        with inventory_lock:
+                            if entry:
+                                entry.name = merge_device_names(entry.name, gatt_name)
+                        try:
+                            with Database(os.path.join(base_path, "warfare.db")) as c:
+                                c.execute('''UPDATE devices
+                                             SET name = CASE
+                                                 WHEN name IS NULL OR trim(name) = '' OR lower(name) IN ('unknown', 'unnamed', 'device', 'ble device', 'n/a', 'none')
+                                                      OR length(?) > length(name)
+                                                 THEN ?
+                                                 ELSE name
+                                             END
+                                             WHERE mac = ?''', (gatt_name, gatt_name, mac))
+                                c.execute('''INSERT INTO device_events (mac, seen_at, rssi, name, oui, platform, metadata, raw_payload, source)
+                                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                                          (mac, datetime.now().isoformat(), None, gatt_name, get_oui_vendor(mac), "Generic",
+                                           json.dumps({"gatt_name": gatt_name}), None, "gatt_name"))
+                        except Exception as e:
+                            logging.debug(f"[!] Failed to persist GATT name for {mac}: {e}")
+                    if entry:
+                        entry.record_gatt_success()
                     logging.info(f"[+] DEEP GATT crawl complete for {mac}. Data saved to {dump_file}")
-                    conn.disconnect()
+                    try:
+                        conn.disconnect()
+                    except Exception:
+                        pass
                     return True
                 else:
                     logging.warning(f"[-] Connection failed for GATT crawl of {mac}")
@@ -333,8 +844,13 @@ def crawl_gatt(mac, base_path, retries=2):
             
             if attempt < retries:
                 time.sleep(2)
+        if entry:
+            entry.record_gatt_failure()
     except Exception as e:
         logging.error(f"[!] GATT Crawl Initialization Failed for {mac}: {e}")
+        with inventory_lock:
+            if entry:
+                entry.record_gatt_failure()
     finally:
         if device: 
             try: device.close()
@@ -360,6 +876,11 @@ def scan_classic(retries=1):
                     parts = line.split(maxsplit=2)
                     if len(parts) >= 3:
                         devices.append({"mac": parts[1], "name": parts[2].strip()})
+            for device in devices:
+                info_text = crawl_classic_info(device["mac"])
+                device["info_text"] = info_text
+                device["parsed_info"] = parse_classic_info(info_text) if info_text else {}
+                device["name"] = merge_device_names(device.get("name"), device["parsed_info"].get("name"))
             return devices
         except subprocess.TimeoutExpired:
             logging.warning(f"[!] Classic Scan Timed Out ({adapter}). Resetting adapter...")
@@ -406,6 +927,15 @@ def start_logged_subprocess(cmd, log_path):
         except Exception:
             pass
         return None
+
+def enable_active_scan(scanner):
+    try:
+        if scanner and scanner.enable_scan_mode(active=True):
+            logging.info("[*] WHAD BLE scan mode enabled (active).")
+        else:
+            logging.warning("[!] WHAD BLE active scan mode could not be enabled.")
+    except Exception as e:
+        logging.warning(f"[!] Failed to enable WHAD BLE active scan mode: {e}")
 
 def close_subprocess_handle(p):
     handle = getattr(p, "_log_handle", None)
@@ -518,8 +1048,14 @@ def handle_commands(base_path, db_path):
                 with Database(db_path) as c:
                     c.execute("SELECT COUNT(*) FROM devices")
                     ble_cnt = c.fetchone()[0]
+                    c.execute("SELECT COUNT(*) FROM device_events")
+                    ble_events = c.fetchone()[0]
                     c.execute("SELECT COUNT(*) FROM classic_devices")
                     cl_cnt = c.fetchone()[0]
+                    c.execute("SELECT COUNT(*) FROM classic_device_events")
+                    cl_events = c.fetchone()[0]
+                    c.execute("SELECT COUNT(*) FROM gatt_characteristics")
+                    gatt_chars = c.fetchone()[0]
                 
                 # Disk usage
                 try:
@@ -529,6 +1065,7 @@ def handle_commands(base_path, db_path):
                 except: pass
                 
                 print(f"[DB] BLE: {ble_cnt} | Classic: {cl_cnt}")
+                print(f"[DB] BLE Events: {ble_events} | Classic Events: {cl_events} | GATT Chars: {gatt_chars}")
                 print(f"[RADIO] Owner: {get_radio_owner()} | Subprocesses: {sum(1 for p in subprocesses if p.poll() is None)}")
                 print(f"[STRESS] Active: {stress_active}")
             elif cmd == "list":
@@ -537,7 +1074,8 @@ def handle_commands(base_path, db_path):
                     sorted_devices = sorted(device_inventory.values(), key=lambda x: x.avg_rssi, reverse=True)
                     for d in sorted_devices[:20]:
                         vendor = get_oui_vendor(d.mac)
-                        print(f"  {d.mac} | {d.avg_rssi:5.1f} dBm | {vendor:8} | Crawled: {d.crawled}")
+                        display_name = f" | {d.name}" if getattr(d, "name", None) else ""
+                        print(f"  {d.mac} | {d.avg_rssi:5.1f} dBm | {vendor:8} | Crawled: {d.crawled}{display_name}")
             elif cmd == "stress":
                 if not stress_active:
                     stress_active = True
@@ -608,12 +1146,13 @@ def mission_loop(base_path, db_path):
         interface = CONFIG["whad_interface"]
         device = WhadDevice.create(interface)
         scanner = Scanner(device)
+        enable_active_scan(scanner)
         set_radio_owner("mission")
         
         last_classic_scan = 0
-        classic_interval = 60
         last_watchdog = 0
-        watchdog_interval = 30
+        classic_interval = CLASSIC_SCAN_INTERVAL
+        watchdog_interval = WATCHDOG_INTERVAL
         
         while mission_active:
             # Ensure device and scanner are active
@@ -621,6 +1160,7 @@ def mission_loop(base_path, db_path):
                 try:
                     device = WhadDevice.create(interface)
                     scanner = Scanner(device)
+                    enable_active_scan(scanner)
                 except Exception as e:
                     logging.error(f"Failed to (re)initialize WHAD device: {e}")
                     time.sleep(5)
@@ -646,40 +1186,43 @@ def mission_loop(base_path, db_path):
             # 1. Process BLE Adverts
             try:
                 # Use discover_devices with a timeout to allow other loop tasks to run
-                for advert in scanner.discover_devices(timeout=5.0, updates=True):
+                for advert in scanner.discover_devices(timeout=BLE_DISCOVERY_TIMEOUT, updates=True):
+                    obs = build_ble_observation(advert)
                     mac = advert.address
                     rssi = advert.rssi
+                    seen_at = datetime.now().isoformat()
+                    summary_row = None
                     with inventory_lock:
                         if mac not in device_inventory:
                             device_inventory[mac] = DeviceEntry(mac)
                             logging.info(f"[+] New BLE Device: {mac} (RSSI: {rssi})")
                         entry = device_inventory[mac]
-                        entry.add_rssi(rssi)
+                        entry.address_type = getattr(advert, "address_type", entry.address_type)
+                        entry.add_rssi(rssi, seen_at=seen_at)
+                        entry.name = merge_device_names(entry.name, obs["name"])
                     
                     with Database(db_path) as c:
-                        raw_payload = ""
-                        try:
-                            raw_payload = advert.adv_records.to_bytes().hex()
-                        except: pass
-                        
-                        platform = detect_platform(raw_payload)
+                        raw_payload = obs["adv_raw"]
+                        scan_rsp_payload = obs["rsp_raw"]
+                        parsed_payload = obs["adv_meta"]
+                        platform = obs["platform"]
                         vendor = get_oui_vendor(mac)
-                        metadata = None
-                        if platform == "Apple":
-                            apple_data = parse_apple_data(raw_payload)
-                            if apple_data:
-                                metadata = json.dumps(apple_data)
-                        
-                        now_iso = datetime.now().isoformat()
-                        c.execute('''INSERT INTO devices (mac, first_seen, last_seen, name, oui, rssi_avg, platform, metadata, raw_payload)
-                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                     ON CONFLICT(mac) DO UPDATE SET 
-                                     last_seen=excluded.last_seen, 
-                                     rssi_avg=excluded.rssi_avg,
-                                     metadata=COALESCE(excluded.metadata, devices.metadata),
-                                     raw_payload=excluded.raw_payload''',
-                              (mac, now_iso, now_iso, advert.name, vendor, entry.avg_rssi, platform, metadata, raw_payload))
-                        queue_ble_record(db_path, (mac, now_iso, now_iso, advert.name, vendor, entry.avg_rssi, platform, metadata, raw_payload))
+                        metadata = json.dumps(obs["metadata"])
+                        now_iso = seen_at
+                        c.execute('''INSERT INTO device_events (mac, seen_at, rssi, name, oui, platform, metadata, raw_payload, scan_rsp_payload, advertisement_metadata, scan_rsp_metadata, source)
+                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                                  (mac, now_iso, rssi, obs["advertisement_name"], vendor, platform, metadata, raw_payload, scan_rsp_payload,
+                                   json.dumps(obs["adv_meta"]), json.dumps(obs["rsp_meta"]) if scan_rsp_payload else None, "advertisement"))
+                        if scan_rsp_payload:
+                            c.execute('''INSERT INTO device_events (mac, seen_at, rssi, name, oui, platform, metadata, raw_payload, scan_rsp_payload, advertisement_metadata, scan_rsp_metadata, source)
+                                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                                      (mac, now_iso, rssi, obs["scan_response_name"] or obs["advertisement_name"], vendor, platform, metadata,
+                                       scan_rsp_payload, None, json.dumps(obs["adv_meta"]), json.dumps(obs["rsp_meta"]), "scan_response"))
+                        summary_row = (mac, now_iso, now_iso, obs["name"] or obs["advertisement_name"], vendor, entry.avg_rssi, platform, metadata, raw_payload, scan_rsp_payload,
+                                       json.dumps(obs["adv_meta"]), json.dumps(obs["rsp_meta"]) if scan_rsp_payload else None,
+                                       entry.min_rssi, entry.max_rssi, entry.sample_count, entry.first_seen, entry.last_seen)
+                    if summary_row:
+                        queue_ble_record(db_path, summary_row)
             except Exception as e:
                 logging.error(f"Scanner error: {e}")
                 if "timeout" in str(e).lower() or "answer to a command" in str(e).lower():
@@ -703,23 +1246,46 @@ def mission_loop(base_path, db_path):
                         logging.info(f"[+] Classic Device Found: {cd['mac']} ({cd['name']})")
                         sdp_xml = crawl_sdp(cd['mac'])
                         now_iso = datetime.now().isoformat()
-                        c.execute('''INSERT INTO classic_devices (mac, name, sdp_xml, last_seen)
-                                     VALUES (?, ?, ?, ?)
+                        parsed_info = cd.get("parsed_info") or {}
+                        with inventory_lock:
+                            entry = device_inventory.get(cd["mac"])
+                            if entry:
+                                entry.classic_info = parsed_info
+                                entry.name = merge_device_names(entry.name, cd.get("name"))
+                        c.execute('''INSERT INTO classic_devices (mac, name, class_of_device, sdp_xml, last_seen)
+                                     VALUES (?, ?, ?, ?, ?)
                                      ON CONFLICT(mac) DO UPDATE SET 
                                      last_seen=excluded.last_seen,
-                                     sdp_xml=excluded.sdp_xml''',
-                                  (cd['mac'], cd['name'], sdp_xml, now_iso))
+                                     sdp_xml=excluded.sdp_xml,
+                                     name=excluded.name,
+                                     class_of_device=COALESCE(excluded.class_of_device, classic_devices.class_of_device)''',
+                                  (cd['mac'], cd['name'], parsed_info.get("class_of_device"), sdp_xml, now_iso))
+                        c.execute('''INSERT INTO classic_device_events (mac, seen_at, name, class_of_device, paired, trusted, blocked, connected, uuids, info_text, sdp_xml, source)
+                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                                  (cd['mac'], now_iso, cd['name'], parsed_info.get("class_of_device"),
+                                   int(parsed_info["paired"]) if parsed_info.get("paired") is not None else None,
+                                   int(parsed_info["trusted"]) if parsed_info.get("trusted") is not None else None,
+                                   int(parsed_info["blocked"]) if parsed_info.get("blocked") is not None else None,
+                                   int(parsed_info["connected"]) if parsed_info.get("connected") is not None else None,
+                                   json.dumps(parsed_info.get("uuids", [])),
+                                   cd.get("info_text"),
+                                   sdp_xml,
+                                   "classic_scan"))
                 last_classic_scan = time.time()
 
             with inventory_lock:
-                # Prioritize: Not crawled AND RSSI > -75 AND attempts < 3 AND not blacklisted
-                # Secondary Priority: Apple devices, then others
-                targets = [d for d in device_inventory.values() if not d.crawled and d.crawl_attempts < 3 and d.avg_rssi > -75 and d.mac not in BLACKLIST]
+                # Prioritize: stable, recently seen, paired/trusted/connected targets first; then strong RSSI and Apple
+                now = time.time()
+                targets = [
+                    d for d in device_inventory.values()
+                    if not d.crawled
+                    and d.crawl_attempts < GATT_CRAWL_ATTEMPTS
+                    and d.avg_rssi > GATT_CRAWL_RSSI_THRESHOLD
+                    and d.mac not in BLACKLIST
+                    and d.gatt_retry_ready()
+                ]
                 if targets:
-                    # Sort by platform (Apple first) then by RSSI
-                    target = sorted(targets, 
-                                    key=lambda x: (1 if get_oui_vendor(x.mac) == "Apple" else 0, x.avg_rssi), 
-                                    reverse=True)[0]
+                    target = sorted(targets, key=lambda x: x.gatt_target_score(), reverse=True)[0]
                     
                     target.crawl_attempts += 1
                     try:
@@ -733,7 +1299,7 @@ def mission_loop(base_path, db_path):
                         target.crawled = True
                     # Device will be re-initialized at top of loop
             flush_ble_queue(db_path)
-            time.sleep(1)
+            time.sleep(BLE_IDLE_SLEEP)
     except Exception as e:
         logging.error(f"Mission Loop Error: {e}")
     finally:

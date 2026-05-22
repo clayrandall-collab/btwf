@@ -55,8 +55,10 @@ Default capture root:
 ### BLE Reconnaissance
 
 - scans BLE advertisements continuously
+- stores advertising and scan-response payloads separately
 - tracks RSSI history per device
 - detects likely platforms from advertisement payloads
+- merges names from advertisement data, scan responses, classic info, and GATT Device Name
 - stores raw payloads and metadata in SQLite
 
 ### Classic Bluetooth Discovery
@@ -93,15 +95,40 @@ The script creates or updates these tables in `warfare.db`:
 
 ### `devices`
 
-Stores BLE sightings, RSSI averages, platform guesses, metadata, and raw advertisement payloads.
+Stores BLE sightings, RSSI averages, platform guesses, metadata, raw advertisement payloads, and RSSI history stats.
+
+### `device_events`
+
+Append-only BLE history for every sighting with timestamp, RSSI, platform, metadata, payload split, and source.
 
 ### `gatt_services`
 
 Stores serialized GATT service dumps keyed by device MAC and service UUID.
 
+### `gatt_characteristics`
+
+Stores per-characteristic GATT rows, including handle, properties, value, and JSON detail.
+
+### `gatt_descriptors`
+
+Stores per-descriptor GATT rows, including handle, value, and JSON detail.
+
 ### `classic_devices`
 
 Stores classic Bluetooth discovery results and SDP XML.
+
+### `classic_device_events`
+
+Append-only classic discovery history with parsed `bluetoothctl info` metadata and SDP XML.
+
+### Discovery Priority
+
+The script prefers, in order:
+
+- complete local names from advertisements or scan responses
+- classic `bluetoothctl info` names
+- GATT Device Name characteristic `0x2A00`
+- shorter or partial names when that is all that is available
 
 ## Command Line
 
@@ -142,6 +169,7 @@ Shows:
 - total discovered devices
 - active devices by RSSI threshold
 - database counts
+- event-table counts
 - current radio owner
 - active subprocess count
 - stress mode state
@@ -188,7 +216,7 @@ The script writes these artifacts:
 - The WHAD device can be preempted by stress mode and then returned to recon mode.
 - Classic scanning uses `bluetoothctl scan on` and turns scanning back off after the device query.
 - BLE database writes are buffered and flushed in batches to reduce SQLite churn.
-- The script persists GATT service data in both JSON files and SQLite.
+- The script persists BLE event history, classic event history, and GATT data in both JSON files and SQLite.
 
 ## Troubleshooting
 
